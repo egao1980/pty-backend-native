@@ -8,13 +8,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  # macOS: self-hosted first, hosted when the Mac is away or for a fork's pull
+  # request (cl-repository#253, #255). Rules: cl-repository
+  # .github/actions/macos-runner.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   natives:
     uses: ./.github/workflows/natives.yml
 
   # Same steps as cl-repository test-system.yml, plus the overlay for this
   # runner staged into lib/<os>-<arch>/ first.
   test:
-    needs: natives
+    needs: [route, natives]
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +36,7 @@ jobs:
           - { os: ubuntu-24.04-arm, pair: linux-arm64 }
           - { os: macos-latest, pair: darwin-arm64 }
           - { os: windows-latest, pair: windows-amd64 }
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
     container: ${{ matrix.os == 'ubuntu-latest' && 'ghcr.io/egao1980/cl-repository/ci-base:latest' || fromJSON('null') }}
     defaults:
       run:

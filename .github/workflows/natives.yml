@@ -10,6 +10,19 @@ env:
   ZIG_VERSION: "0.17.1"
 
 jobs:
+  # macOS: self-hosted first, hosted when the Mac is away or for a fork's pull
+  # request (cl-repository#253, #255). Rules: cl-repository
+  # .github/actions/macos-runner.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   cross:
     runs-on: ubuntu-latest
     steps:
@@ -26,7 +39,8 @@ jobs:
         with: { name: native-windows-amd64, path: lib/windows-amd64/ }
 
   darwin:
-    runs-on: macos-latest
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.map)['macos-latest'] || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v5
       - uses: mlugg/setup-zig@v2
