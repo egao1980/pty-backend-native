@@ -17,7 +17,7 @@
   :properties (:cl-repo (:provides ("pty-backend-native"))))
 
 (defsystem "pty-backend-native/tests"
-  :depends-on ("pty-backend-native" "rove")
+  :depends-on ("pty-backend-native" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
