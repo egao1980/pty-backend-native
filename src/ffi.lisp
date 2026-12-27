@@ -1,11 +1,16 @@
 (in-package #:pty-backend-native)
 
-(defconstant +abi+ 1)
+(defconstant +abi+ 2)
 
 (cffi:defcfun ("pty_cl_abi" %abi) :int)
-(cffi:defcfun ("pty_cl_spawn" %spawn) :int
-  (file :string) (argv :pointer) (envp :pointer) (cwd :pointer)
+(cffi:defcfun ("pty_cl_open" %open) :int
   (cols :uint16) (rows :uint16) (out :pointer) (out-errno :pointer))
+
+(cffi:defcfun ("pty_cl_start" %start) :int
+  (pty :pointer) (file :string) (argv :pointer) (envp :pointer) (cwd :pointer)
+  (out-errno :pointer))
+
+(cffi:defcfun ("pty_cl_name" %name) :string (pty :pointer))
 (cffi:defcfun ("pty_cl_read" %read) :long
   (pty :pointer) (buf :pointer) (len :size) (timeout-ms :int))
 (cffi:defcfun ("pty_cl_write" %write) :long

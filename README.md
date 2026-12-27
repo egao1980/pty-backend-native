@@ -9,6 +9,8 @@
 
 No Lisp code runs in a forked child.
 
+`open-pty` / `pty-terminal-name` / `pty-start` (0.3.0): the pty first, its child later. The name is the slave's device on Unix, NIL on Windows. Closing a pty without a child signals no process.
+
 The child gets `STARTF_USESTDHANDLES` with invalid std handles, so it never inherits a redirected parent's handles; its console output always goes to the pseudo console.
 
 ## Overlays
