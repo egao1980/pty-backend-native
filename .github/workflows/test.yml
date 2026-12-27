@@ -37,6 +37,7 @@ jobs:
           - { os: macos-latest, pair: darwin-arm64 }
           - { os: windows-latest, pair: windows-amd64 }
     runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
+    timeout-minutes: 25   # a pty that hangs must not hold a runner
     container: ${{ matrix.os == 'ubuntu-latest' && 'ghcr.io/egao1980/cl-repository/ci-base:latest' || fromJSON('null') }}
     defaults:
       run:
