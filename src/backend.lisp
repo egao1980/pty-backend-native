@@ -37,8 +37,23 @@ finalizer; NIL once closed.")
 (defparameter +signal-numbers+ '((:hup . 1) (:int . 2) (:kill . 9) (:term . 15))
   "The C ABI's portable signal numbers (same as Linux and macOS).")
 
-(defmethod pp:backend-spawn-pty ((backend native-backend) command
-                                 &key cols rows directory environment)
+(defun %spawn-error (command code)
+  (error 'pp:pty-spawn-error :command command :code code :message (%describe-error code)))
+
+(defmethod pp:backend-open-pty ((backend native-backend) &key cols rows)
+  (cffi:with-foreign-objects ((out :pointer) (err :int))
+    (unless (zerop (%open cols rows out err))
+      (%spawn-error nil (cffi:mem-ref err :int)))
+    (let* ((cell (list (cffi:mem-ref out :pointer)))
+           (pty (make-instance 'native-pty :backend backend :handle cell
+                                           :cols cols :rows rows)))
+      (trivial-garbage:finalize pty (lambda ()
+                                      (when (car cell)
+                                        (%close (car cell))
+                                        (setf (car cell) nil))))
+      pty)))
+
+(defmethod pp:backend-start-pty ((pty native-pty) command &key directory environment)
   (let ((argv (%string-array command))
         (envp (%string-array (loop for (k . v) in (pp:pty-environment-entries environment)
                                    collect (format nil "~A=~A" k v))))
@@ -46,24 +61,25 @@ finalizer; NIL once closed.")
                  (cffi:foreign-string-alloc directory :encoding :utf-8)
                  (cffi:null-pointer))))
     (unwind-protect
-         (cffi:with-foreign-objects ((out :pointer) (err :int))
-           (let ((result (%spawn (first command) argv envp cwd cols rows out err)))
-             (unless (zerop result)
-               (error 'pp:pty-spawn-error
-                      :command command
-                      :code (cffi:mem-ref err :int)
-                      :message (%describe-error (cffi:mem-ref err :int))))
-             (let* ((cell (list (cffi:mem-ref out :pointer)))
-                    (pty (make-instance 'native-pty :backend backend :handle cell
-                                                    :cols cols :rows rows)))
-               (trivial-garbage:finalize pty (lambda ()
-                                               (when (car cell)
-                                                 (%close (car cell))
-                                                 (setf (car cell) nil))))
-               pty)))
+         (cffi:with-foreign-object (err :int)
+           (unless (zerop (%start (%handle pty) (first command) argv envp cwd err))
+             (%spawn-error command (cffi:mem-ref err :int))))
       (%free-string-array argv)
       (%free-string-array envp)
       (unless (cffi:null-pointer-p cwd) (cffi:foreign-string-free cwd)))))
+
+(defmethod pp:backend-spawn-pty ((backend native-backend) command
+                                 &key cols rows directory environment)
+  (let ((pty (pp:backend-open-pty backend :cols cols :rows rows))
+        (started nil))
+    (unwind-protect
+         (progn (pp:backend-start-pty pty command :directory directory :environment environment)
+           (setf started t)
+           pty)
+      (unless started (pp:pty-close pty)))))
+
+(defmethod pp:pty-terminal-name ((pty native-pty))
+  (%name (%handle pty)))
 
 (defun %describe-error (code)
   #-windows

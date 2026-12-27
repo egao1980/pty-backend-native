@@ -1,10 +1,10 @@
 (defsystem "pty-backend-native"
-  :version "0.2.1"
+  :version "0.3.0"
   :description "pty-protocol backend: forkpty-style spawn on Unix, ConPTY on Windows (small C library)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
-  :depends-on ("pty-protocol" "cffi" "uiop" "trivial-garbage")
+  :depends-on ((:version "pty-protocol" "0.2.0") "cffi" "uiop" "trivial-garbage")
   :serial t
   :pathname "src"
   :components ((:file "package")

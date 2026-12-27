@@ -100,13 +100,37 @@
       (ok (pp:pty-closed-p p))
       (ok (signals (pp:pty-read p) 'pp:pty-closed-error))))
 
+  (deftest close-without-a-child
+    ;; must not signal anything: there is no process to signal
+    (let ((p (pp:open-pty)))
+      (pp:pty-close p)
+      (ok (pp:pty-closed-p p)))
+    (dotimes (i 20) (pp:open-pty))
+    (trivial-garbage:gc :full t)
+    (pp:with-pty (p '("sh" "-c" "printf ok"))
+      (ok (search "ok" (read-all p)))))
   (deftest many-ptys-and-gc
     (dotimes (i 40)
       (let ((p (pp:spawn-pty '("sh" "-c" "printf x"))))
         (if (evenp i) (pp:pty-close p) (read-all p :timeout 1))))
     (trivial-garbage:gc :full t)
     (pp:with-pty (p '("sh" "-c" "printf ok"))
-      (ok (search "ok" (read-all p))))))
+      (ok (search "ok" (read-all p)))))
+  (deftest open-then-start
+    (let ((p (pp:open-pty :cols 97 :rows 31)))
+      (unwind-protect
+           (let ((name (pp:pty-terminal-name p)))
+             (ok (eql 0 (search "/dev/" name)))
+             (ok (null (pp:pty-alive-p p)))
+             (ok (signals (pp:pty-start p '("no-such-program-pty")) 'pp:pty-spawn-error))
+             (pp:pty-start p '("sh" "-c" "tty; stty size; printf \"$A.\"; exit 4")
+                           :environment '(("A" . "b")))
+             (let ((out (read-all p)))
+               (ok (search name out) "the child's terminal is the one named")
+               (ok (search "31 97" out))
+               (ok (search "b." out)))
+             (ok (eql 4 (pp:pty-wait p :timeout 5))))
+        (pp:pty-close p)))))
 
 #+windows
 (progn
@@ -138,4 +162,17 @@
       (pp:pty-signal p :kill)
       (ok (pp:pty-wait p :timeout 10))
       (pp:pty-close p)
-      (ok (pp:pty-closed-p p)))))
+      (ok (pp:pty-closed-p p))))
+  (deftest open-then-start
+    (let ((p (pp:open-pty :cols 97 :rows 31)))
+      (unwind-protect
+           (progn
+             (ok (null (pp:pty-terminal-name p)))
+             (ok (signals (pp:pty-start p '("no-such-program-pty.exe")) 'pp:pty-spawn-error))
+             (pp:pty-start p '("cmd.exe" "/c" "echo started& exit 4"))
+             (ok (search "started" (read-all p :timeout 10)))
+             (ok (eql 4 (pp:pty-wait p :timeout 10))))
+        (pp:pty-close p)))
+    (let ((p (pp:open-pty)))
+      (pp:pty-close p)
+      (ok (pp:pty-closed-p p) "closed without a child"))))

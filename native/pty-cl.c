@@ -3,8 +3,13 @@
  * forkpty-style fork/exec on Unix, ConPTY on Windows. Lisp (CFFI) calls these;
  * no Lisp code ever runs in a forked child.
  *
+ * pty_cl_open makes a pty with no child, pty_cl_start its one child (after a
+ * failed start it can be called again). pty_cl_close takes either.
+ *
  * Return conventions:
- *   pty_cl_spawn   0 ok, else an errno / GetLastError code (also *out_errno)
+ *   pty_cl_open, pty_cl_start
+ *                  0 ok, else an errno / GetLastError code (also *out_errno)
+ *   pty_cl_name    the child's terminal device, NULL where it has no name
  *   pty_cl_read    >0 bytes, 0 timeout, -1 EOF, -2 error (pty_cl_errno)
  *   pty_cl_write   bytes written (all of them), -1 error (pty_cl_errno)
  *   pty_cl_wait    1 exited, 0 timeout, -1 error
@@ -24,7 +29,7 @@
 #define CL_API __attribute__((visibility("default")))
 #endif
 
-#define PTY_CL_ABI 1
+#define PTY_CL_ABI 2
 
 CL_API int pty_cl_abi(void) { return PTY_CL_ABI; }
 
@@ -72,7 +77,9 @@ static int wait_fd(int fd, int for_write, int timeout_ms) {
 
 typedef struct pty_cl {
   int master;
-  pid_t pid;
+  char *slave_name;
+  struct winsize ws;
+  pid_t pid;   /* 0 before pty_cl_start: never pass it to kill then */
   int exited;
   int code;    /* exit status if exited normally, else -1 */
   int signal;  /* terminating signal, else 0 */
@@ -102,34 +109,51 @@ static const char *env_path(char *const envp[]) {
   return "/usr/local/bin:/usr/bin:/bin";
 }
 
-CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[],
-                        const char *cwd, uint16_t cols, uint16_t rows,
-                        pty_cl_t **out, int *out_errno) {
-  int err = 0, master = -1, errpipe[2] = {-1, -1};
-  char *slave_name = NULL, *candidate = NULL;
+CL_API int pty_cl_open(uint16_t cols, uint16_t rows, pty_cl_t **out, int *out_errno) {
+  int err = 0;
+  const char *name;
+  pty_cl_t *p = calloc(1, sizeof *p);
+
+  *out = NULL;
+  if (!p) { *out_errno = ENOMEM; return ENOMEM; }
+  p->code = -1;
+  p->master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (p->master < 0 || grantpt(p->master) < 0 || unlockpt(p->master) < 0) { err = errno; goto fail; }
+  set_cloexec(p->master);
+  name = ptsname(p->master);
+  if (!name) { err = errno; goto fail; }
+  p->slave_name = strdup(name);
+  if (!p->slave_name) { err = ENOMEM; goto fail; }
+  /* The child sets the size on its slave: macOS rejects TIOCSWINSZ on a
+   * master whose slave has never been opened (ENOTTY). */
+  p->ws.ws_col = cols;
+  p->ws.ws_row = rows;
+  *out = p;
+  *out_errno = 0;
+  return 0;
+
+fail:
+  if (p->master >= 0) close(p->master);
+  free(p);
+  *out_errno = err;
+  return err ? err : -1;
+}
+
+CL_API const char *pty_cl_name(pty_cl_t *p) { return p->slave_name; }
+
+CL_API int pty_cl_start(pty_cl_t *p, const char *file, char *const argv[],
+                        char *const envp[], const char *cwd, int *out_errno) {
+  int err = 0, errpipe[2] = {-1, -1};
+  char *candidate = NULL;
+  const char *slave_name = p->slave_name;
+  struct winsize ws = p->ws;
   pid_t pid;
-  struct winsize ws;
   struct rlimit rl;
   int max_fd;
   const char *path;
   size_t file_len, cand_cap;
 
-  *out = NULL;
-  master = posix_openpt(O_RDWR | O_NOCTTY);
-  if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0) { err = errno; goto fail; }
-  set_cloexec(master);
-  {
-    const char *name = ptsname(master);
-    if (!name) { err = errno; goto fail; }
-    slave_name = strdup(name);
-    if (!slave_name) { err = ENOMEM; goto fail; }
-  }
-  /* The child sets the size on its slave: macOS rejects TIOCSWINSZ on a
-   * master whose slave has never been opened (ENOTTY). */
-  memset(&ws, 0, sizeof ws);
-  ws.ws_col = cols;
-  ws.ws_row = rows;
-
+  if (p->pid) { err = EBUSY; goto fail; }
   if (pipe(errpipe) < 0) { err = errno; goto fail; }
   set_cloexec(errpipe[0]);
   set_cloexec(errpipe[1]);
@@ -175,12 +199,12 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
         child_fail(errpipe[1], errno);
       }
     }
-    for (const char *p = path;;) {
-      const char *end = p;
+    for (const char *q = path;;) {
+      const char *end = q;
       size_t n = 0;
       while (*end && *end != ':') end++;
-      if (end == p) { candidate[n++] = '.'; }
-      else { while (p < end) candidate[n++] = *p++; }
+      if (end == q) { candidate[n++] = '.'; }
+      else { while (q < end) candidate[n++] = *q++; }
       candidate[n++] = '/';
       for (size_t i = 0; i < file_len; i++) candidate[n++] = file[i];
       candidate[n] = 0;
@@ -188,7 +212,7 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
       if (errno == EACCES) last = EACCES;
       else if (errno != ENOENT && errno != ENOTDIR && last != EACCES) last = errno;
       if (!*end) break;
-      p = end + 1;
+      q = end + 1;
     }
     (void)cl_strlen;
     child_fail(errpipe[1], last);
@@ -210,24 +234,14 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
       goto fail;
     }
   }
-  free(slave_name);
   free(candidate);
-  {
-    pty_cl_t *p = calloc(1, sizeof *p);
-    if (!p) { kill(pid, SIGKILL); err = ENOMEM; goto fail; }
-    p->master = master;
-    p->pid = pid;
-    p->code = -1;
-    *out = p;
-  }
+  p->pid = pid;
   *out_errno = 0;
   return 0;
 
 fail:
   if (errpipe[0] >= 0) close(errpipe[0]);
   if (errpipe[1] >= 0) close(errpipe[1]);
-  if (master >= 0) close(master);
-  free(slave_name);
   free(candidate);
   *out_errno = err;
   return err ? err : -1;
@@ -290,6 +304,7 @@ static int native_signal(int portable) {
 }
 
 CL_API int pty_cl_signal(pty_cl_t *p, int sig) {
+  if (!p->pid) { p->last_errno = ESRCH; return -1; }
   if (p->exited) return 0;
   if (kill(p->pid, native_signal(sig)) < 0) { p->last_errno = errno; return -1; }
   return 0;
@@ -302,6 +317,7 @@ static void record_status(pty_cl_t *p, int st) {
 }
 
 CL_API int pty_cl_wait(pty_cl_t *p, int timeout_ms, int *code, int *sig) {
+  if (!p->pid) { p->last_errno = ESRCH; return -1; }
   if (!p->exited) {
     int st;
     pid_t r;
@@ -332,7 +348,7 @@ CL_API int pty_cl_errno(pty_cl_t *p) { return p->last_errno; }
 
 CL_API void pty_cl_close(pty_cl_t *p) {
   if (!p) return;
-  if (!p->exited) {
+  if (p->pid && !p->exited) {
     int code, sig;
     kill(p->pid, SIGHUP);
     if (pty_cl_wait(p, 200, &code, &sig) == 0) {
@@ -341,6 +357,7 @@ CL_API void pty_cl_close(pty_cl_t *p) {
     }
   }
   close(p->master);
+  free(p->slave_name);
   free(p);
 }
 
@@ -437,22 +454,17 @@ static wchar_t *env_block(char *const envp[]) {
   return block;
 }
 
-CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[],
-                        const char *cwd, uint16_t cols, uint16_t rows,
-                        pty_cl_t **out, int *out_errno) {
+CL_API int pty_cl_open(uint16_t cols, uint16_t rows, pty_cl_t **out, int *out_errno) {
   HANDLE in_read = NULL, in_write = NULL, out_read = NULL, out_write = NULL;
   cl_hpcon hpc = NULL;
-  wchar_t *cmd = NULL, *env = NULL, *wcwd = NULL;
-  size_t cmd_len = 0, cmd_cap = 0;
-  STARTUPINFOEXW si;
-  PROCESS_INFORMATION pi;
-  SIZE_T attr_size = 0;
   DWORD err = 0;
   COORD size;
-  (void)file;
+  pty_cl_t *p = NULL;
 
   *out = NULL;
   if (!load_conpty()) { err = ERROR_CALL_NOT_IMPLEMENTED; goto fail; }
+  p = calloc(1, sizeof *p);
+  if (!p) { err = ERROR_NOT_ENOUGH_MEMORY; goto fail; }
   if (!CreatePipe(&in_read, &in_write, NULL, 0) || !CreatePipe(&out_read, &out_write, NULL, 0)) {
     err = GetLastError();
     goto fail;
@@ -460,7 +472,40 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
   size.X = (SHORT)cols;
   size.Y = (SHORT)rows;
   if (FAILED(p_create(size, in_read, out_write, 0, &hpc))) { err = GetLastError(); goto fail; }
+  /* The pseudo console holds its own references. */
+  CloseHandle(in_read);
+  CloseHandle(out_write);
+  p->hpc = hpc;
+  p->in_write = in_write;
+  p->out_read = out_read;
+  p->code = -1;
+  *out = p;
+  *out_errno = 0;
+  return 0;
 
+fail:
+  if (in_read) CloseHandle(in_read);
+  if (out_write) CloseHandle(out_write);
+  if (in_write) CloseHandle(in_write);
+  if (out_read) CloseHandle(out_read);
+  free(p);
+  *out_errno = (int)err;
+  return err ? (int)err : -1;
+}
+
+CL_API const char *pty_cl_name(pty_cl_t *p) { (void)p; return NULL; }
+
+CL_API int pty_cl_start(pty_cl_t *p, const char *file, char *const argv[],
+                        char *const envp[], const char *cwd, int *out_errno) {
+  wchar_t *cmd = NULL, *env = NULL, *wcwd = NULL;
+  size_t cmd_len = 0, cmd_cap = 0;
+  STARTUPINFOEXW si;
+  PROCESS_INFORMATION pi;
+  SIZE_T attr_size = 0;
+  DWORD err = 0;
+  (void)file;
+
+  if (p->process) { err = ERROR_BUSY; goto fail; }
   for (char *const *a = argv; *a; a++) {
     wchar_t *w = utf16(*a);
     if (!w) { err = ERROR_NOT_ENOUGH_MEMORY; goto fail; }
@@ -484,7 +529,7 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
   if (!si.lpAttributeList ||
       !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size) ||
       !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                                 hpc, sizeof hpc, NULL, NULL)) {
+                                 p->hpc, sizeof p->hpc, NULL, NULL)) {
     err = GetLastError();
     goto fail;
   }
@@ -500,32 +545,15 @@ CL_API int pty_cl_spawn(const char *file, char *const argv[], char *const envp[]
   DeleteProcThreadAttributeList(si.lpAttributeList);
   free(si.lpAttributeList);
   CloseHandle(pi.hThread);
-  /* The pseudo console holds its own references. */
-  CloseHandle(in_read);
-  CloseHandle(out_write);
   free(cmd);
   free(env);
   free(wcwd);
-
-  pty_cl_t *p = calloc(1, sizeof *p);
-  if (!p) { TerminateProcess(pi.hProcess, 1); err = ERROR_NOT_ENOUGH_MEMORY; goto fail_late; }
-  p->hpc = hpc;
-  p->in_write = in_write;
-  p->out_read = out_read;
   p->process = pi.hProcess;
   p->pid = pi.dwProcessId;
-  p->code = -1;
-  *out = p;
   *out_errno = 0;
   return 0;
 
 fail:
-  if (in_read) CloseHandle(in_read);
-  if (out_write) CloseHandle(out_write);
-fail_late:
-  if (hpc) p_close(hpc);
-  if (in_write) CloseHandle(in_write);
-  if (out_read) CloseHandle(out_read);
   free(cmd);
   free(env);
   free(wcwd);
@@ -572,7 +600,7 @@ CL_API long pty_cl_read(pty_cl_t *p, uint8_t *buf, size_t len, int timeout_ms) {
       p->quiet_since = GetTickCount64();
       return (long)n;
     }
-    if (WaitForSingleObject(p->process, 0) == WAIT_OBJECT_0) {
+    if (p->process && WaitForSingleObject(p->process, 0) == WAIT_OBJECT_0) {
       ULONGLONG now = GetTickCount64();
       if (!p->exit_seen) { p->exit_seen = 1; p->quiet_since = now; }
       if (now - p->quiet_since >= QUIET_MS) start_closing(p);
@@ -605,6 +633,7 @@ CL_API int pty_cl_resize(pty_cl_t *p, uint16_t cols, uint16_t rows) {
 }
 
 CL_API int pty_cl_signal(pty_cl_t *p, int sig) {
+  if (!p->process) { p->last_errno = ERROR_INVALID_HANDLE; return -1; }
   if (sig == 2) {  /* INT: what Ctrl-C would send */
     uint8_t ctrl_c = 3;
     return pty_cl_write(p, &ctrl_c, 1) == 1 ? 0 : -1;
@@ -619,6 +648,7 @@ CL_API int pty_cl_signal(pty_cl_t *p, int sig) {
 }
 
 CL_API int pty_cl_wait(pty_cl_t *p, int timeout_ms, int *code, int *sig) {
+  if (!p->process) { p->last_errno = ERROR_INVALID_HANDLE; return -1; }
   if (!p->exited) {
     DWORD r = WaitForSingleObject(p->process, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
     if (r == WAIT_TIMEOUT) return 0;
@@ -638,7 +668,8 @@ CL_API int pty_cl_errno(pty_cl_t *p) { return p->last_errno; }
 
 CL_API void pty_cl_close(pty_cl_t *p) {
   if (!p) return;
-  if (WaitForSingleObject(p->process, 0) != WAIT_OBJECT_0) TerminateProcess(p->process, 1);
+  if (p->process && WaitForSingleObject(p->process, 0) != WAIT_OBJECT_0)
+    TerminateProcess(p->process, 1);
   start_closing(p);
   /* Drain so ClosePseudoConsole can finish, then wait for the closer. */
   {
@@ -652,7 +683,7 @@ CL_API void pty_cl_close(pty_cl_t *p) {
   }
   CloseHandle(p->in_write);
   CloseHandle(p->out_read);
-  CloseHandle(p->process);
+  if (p->process) CloseHandle(p->process);
   free(p);
 }
 #endif
