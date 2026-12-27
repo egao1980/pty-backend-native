@@ -176,3 +176,54 @@
     (let ((p (pp:open-pty)))
       (pp:pty-close p)
       (ok (pp:pty-closed-p p) "closed without a child"))))
+
+;;; ---- pty-close and output nobody has read (#9) ----
+
+(defun close-ends-p (pty seconds)
+  "PTY-CLOSE on a thread of its own: true when it is back within SECONDS. A close that
+hangs then fails a test and not the job."
+  (let ((thread (bt:make-thread (lambda () (pp:pty-close pty)) :name "pty-close"))
+        (deadline (+ (get-internal-real-time) (* seconds internal-time-units-per-second))))
+    (loop while (bt:thread-alive-p thread)
+          do (when (> (get-internal-real-time) deadline)
+               (return-from close-ends-p nil))
+             (sleep 0.02))
+    t))
+
+(defparameter *writes-for-ever*
+  #-windows '("/bin/sh" "-c" "trap '' HUP; yes")
+  #+windows '("cmd.exe" "/c" "for /l %i in (1,0,2) do @echo line"))
+
+(deftest close-with-unread-output
+  (dotimes (i 3)
+    (let ((p (pp:spawn-pty *writes-for-ever*)))
+      (sleep 0.5)
+      (ok (close-ends-p p 10))
+      (ok (pp:pty-closed-p p)))))
+
+(deftest close-after-an-exit-with-unread-output
+  (let ((p (pp:spawn-pty #-windows '("/bin/sh" "-c" "printf hello")
+                         #+windows '("cmd.exe" "/c" "echo hello"))))
+    (sleep 0.5)
+    (ok (close-ends-p p 10))))
+
+(deftest only-close-drops-output
+  ;; a wait, a signal and a timeout leave it to the reader
+  (pp:with-pty (p #-windows '("/bin/sh" "-c" "printf hello")
+                  #+windows '("cmd.exe" "/c" "echo hello& ping -n 2 127.0.0.1 >nul"))
+    (pp:pty-wait p :timeout 0.5)
+    (pp:pty-alive-p p)
+    (ok (search "hello" (read-all p)))
+    (ok (eql 0 (pp:pty-wait p :timeout 5)))))
+
+#-windows
+(deftest close-lets-the-child-end-itself
+  ;; a full terminal does not take the child's time after SIGHUP away
+  (uiop:with-temporary-file (:pathname path)
+    (let ((p (pp:spawn-pty
+              (list "/bin/sh" "-c"
+                    (format nil "trap 'echo ended > \"~A\"; exit 0' HUP; while :; do echo line; done"
+                            (uiop:native-namestring path))))))
+      (sleep 0.5)
+      (ok (close-ends-p p 10))
+      (ok (equal (uiop:read-file-line path) "ended")))))

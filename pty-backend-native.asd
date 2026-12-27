@@ -1,5 +1,5 @@
 (defsystem "pty-backend-native"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "pty-protocol backend: forkpty-style spawn on Unix, ConPTY on Windows (small C library)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -17,7 +17,7 @@
   :properties (:cl-repo (:provides ("pty-backend-native"))))
 
 (defsystem "pty-backend-native/tests"
-  :depends-on ("pty-backend-native" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
+  :depends-on ("pty-backend-native" "bordeaux-threads" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
