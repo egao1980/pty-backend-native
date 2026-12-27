@@ -11,6 +11,8 @@ No Lisp code runs in a forked child.
 
 `open-pty` / `pty-terminal-name` / `pty-start` (0.3.0): the pty first, its child later. The name is the slave's device on Unix, NIL on Windows. Closing a pty without a child signals no process.
 
+`pty-close` ends in at most about 3 seconds on Unix and 5 on Windows, whatever the child does (0.3.1). On Unix the child gets SIGHUP and 0.2 s to end itself, then SIGKILL. Output nobody has read is dropped by the close and by nothing else: read to the end first when you want it. On macOS a process whose output is unread does not finish its exit, so `pty-wait` there needs a reader too.
+
 The child gets `STARTF_USESTDHANDLES` with invalid std handles, so it never inherits a redirected parent's handles; its console output always goes to the pseudo console.
 
 ## Overlays

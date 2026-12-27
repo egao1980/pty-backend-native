@@ -346,17 +346,56 @@ CL_API int pty_cl_wait(pty_cl_t *p, int timeout_ms, int *code, int *sig) {
 CL_API long pty_cl_pid(pty_cl_t *p) { return (long)p->pid; }
 CL_API int pty_cl_errno(pty_cl_t *p) { return p->last_errno; }
 
-CL_API void pty_cl_close(pty_cl_t *p) {
-  if (!p) return;
-  if (p->pid && !p->exited) {
-    int code, sig;
-    kill(p->pid, SIGHUP);
-    if (pty_cl_wait(p, 200, &code, &sig) == 0) {
-      kill(p->pid, SIGKILL);
-      pty_cl_wait(p, -1, &code, &sig);
+static long now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Wait at most LIMIT_MS for the child, and read and drop what it writes: on
+ * macOS a process does not finish its exit while its terminal holds output
+ * nobody has read. Only for pty_cl_close: anywhere else the output is the
+ * reader's. 1 gone, 0 not yet. */
+static int wait_and_drop(pty_cl_t *p, long limit_ms) {
+  uint8_t buf[4096];
+  long end = now_ms() + limit_ms;
+  int code, sig, open = 1;
+  for (;;) {
+    int r = pty_cl_wait(p, 0, &code, &sig);
+    if (r) return 1; /* also when there is no such child any more */
+    if (now_ms() >= end) return 0;
+    if (open) {
+      ssize_t n = 1;
+      r = wait_fd(p->master, 0, 5);
+      if (r > 0) n = read(p->master, buf, sizeof buf);
+      if (n == 0 || ((r < 0 || n < 0) && errno != EINTR && errno != EAGAIN)) open = 0;
+    } else {
+      struct timespec ts = {0, 5 * 1000 * 1000};
+      nanosleep(&ts, NULL);
     }
   }
+}
+
+/* Every wait has a limit. A child that is still there after the last one (it
+ * hangs in the kernel) is left to the system. */
+CL_API void pty_cl_close(pty_cl_t *p) {
+  int gone = 1;
+  if (!p) return;
+  if (p->pid && !p->exited) {
+    kill(p->pid, SIGHUP);
+    gone = wait_and_drop(p, 200);
+    if (!gone) {
+      kill(p->pid, SIGKILL);
+      gone = wait_and_drop(p, 500);
+    }
+  }
+  /* A grandchild may still write. Closing the master ends its terminal, and
+   * the exit of a child that waits for the output to be read. */
   close(p->master);
+  if (!gone) {
+    int code, sig;
+    pty_cl_wait(p, 2000, &code, &sig);
+  }
   free(p->slave_name);
   free(p);
 }

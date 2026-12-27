@@ -1,5 +1,5 @@
 (defsystem "pty-backend-native"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "pty-protocol backend: forkpty-style spawn on Unix, ConPTY on Windows (small C library)"
   :author "Nikolai Matiushev"
   :license "MIT"
